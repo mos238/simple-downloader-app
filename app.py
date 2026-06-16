@@ -5,6 +5,7 @@ import uuid
 import re
 import subprocess
 import logging
+import sys
 
 app = Flask(__name__)
 CORS(app)
@@ -32,59 +33,87 @@ def index():
 
 @app.route('/download', methods=['POST'])
 def download():
-    data = request.json
-    url = data.get('url')
-    
-    if not url:
-        return jsonify({'error': 'No URL provided'}), 400
-    
-    url = clean_url(url)
-    logger.info(f"Downloading: {url}")
-    
-    # Check if yt-dlp exists
     try:
-        subprocess.run(['yt-dlp', '--version'], capture_output=True, check=True)
-    except:
-        return jsonify({'error': 'yt-dlp not installed. Please try again later.'}), 500
-    
-    filename = f"{uuid.uuid4().hex}.mp4"
-    filepath = os.path.join(DOWNLOAD_FOLDER, filename)
-    
-    try:
-        cmd = [
-            'yt-dlp',
-            '-f', 'best',
-            '--no-warnings',
-            '--quiet',
-            '-o', filepath,
-            url
-        ]
+        data = request.json
+        url = data.get('url')
         
-        logger.info(f"Running: {' '.join(cmd)}")
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if not url:
+            return jsonify({'error': 'No URL provided'}), 400
         
-        if result.returncode != 0:
-            logger.error(f"yt-dlp error: {result.stderr}")
-            return jsonify({'error': f'Download failed: {result.stderr[:100]}'}), 500
+        url = clean_url(url)
+        logger.info(f"Downloading: {url}")
         
-        if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+        # Try using python yt-dlp library first
+        try:
+            import yt_dlp
+            logger.info(f"yt-dlp version: {yt_dlp.__version__}")
+            
+            ydl_opts = {
+                'format': 'bestvideo+bestaudio/best',
+                'merge_output_format': 'mp4',
+                'outtmpl': os.path.join(DOWNLOAD_FOLDER, '%(title)s_%(id)s.%(ext)s'),
+                'quiet': True,
+                'no_warnings': True,
+                'nocheckcertificate': True,
+            }
+            
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                downloaded_file = ydl.prepare_filename(info)
+                if not os.path.exists(downloaded_file):
+                    return jsonify({'error': 'File not created'}), 500
+                
+                return send_file(
+                    downloaded_file,
+                    as_attachment=True,
+                    download_name=f"video_{uuid.uuid4().hex[:8]}.mp4"
+                )
+                
+        except ImportError:
+            logger.error("yt-dlp library not found, trying subprocess")
+            # Fallback to subprocess
+            filename = f"{uuid.uuid4().hex}.mp4"
+            filepath = os.path.join(DOWNLOAD_FOLDER, filename)
+            
+            cmd = [
+                'yt-dlp',
+                '-f', 'bestvideo+bestaudio/best',
+                '--merge-output-format', 'mp4',
+                '--no-warnings',
+                '--quiet',
+                '--no-check-certificate',
+                '-o', filepath,
+                url
+            ]
+            
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            
+            if result.returncode != 0:
+                return jsonify({'error': f'Download failed: {result.stderr[:100]}'}), 500
+            
+            if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+                return jsonify({'error': 'File not created'}), 500
+            
             return send_file(
                 filepath,
                 as_attachment=True,
                 download_name=f"video_{uuid.uuid4().hex[:8]}.mp4"
             )
-        else:
-            return jsonify({'error': 'File not created'}), 500
             
+    except subprocess.TimeoutExpired:
+        return jsonify({'error': 'Download timed out'}), 500
     except Exception as e:
         logger.error(f"Error: {str(e)}")
         return jsonify({'error': str(e)}), 500
     finally:
-        if os.path.exists(filepath):
-            try:
-                os.remove(filepath)
-            except:
-                pass
+        # Clean up downloads folder after sending
+        try:
+            for f in os.listdir(DOWNLOAD_FOLDER):
+                filepath = os.path.join(DOWNLOAD_FOLDER, f)
+                if os.path.isfile(filepath):
+                    os.remove(filepath)
+        except:
+            pass
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=5002)
